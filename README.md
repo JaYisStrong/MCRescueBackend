@@ -47,9 +47,16 @@ server.port=8080
 
 spring.datasource.url=jdbc:sqlserver://127.0.0.1:1433;databaseName=mcrescue;encrypt=true;trustServerCertificate=true
 spring.datasource.username=sa
-spring.datasource.password=YourStrong!Passw0rd
+spring.datasource.password=${MCRESCUE_DB_PASSWORD}
 spring.datasource.driver-class-name=com.microsoft.sqlserver.jdbc.SQLServerDriver
 spring.sql.init.mode=never
+```
+
+Set the password in your environment before starting the backend (it is not
+committed in this repo):
+
+```bash
+export MCRESCUE_DB_PASSWORD='<your-local-sa-password>'
 ```
 
 - SQL Server container: `mcr.microsoft.com/mssql/server:2025-latest` (container name `mscrescue`)
