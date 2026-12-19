@@ -19,6 +19,9 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+import jakarta.servlet.http.HttpServletRequest;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -43,138 +46,31 @@ public class McRescueApiController {
 
     private final JdbcTemplate jdbc;
     private final SimpMessagingTemplate messaging;
+    private final LiveBroadcastService broadcasts;
+    private final RescuerGeoService geo;
+    private final NotificationDispatchService notifications;
 
     /** Cached check so every rescuer write does not query sys.columns. */
     private volatile Boolean geoColumnAvailable;
 
-    public McRescueApiController(JdbcTemplate jdbc, SimpMessagingTemplate messaging) {
+    public McRescueApiController(JdbcTemplate jdbc, SimpMessagingTemplate messaging,
+                               LiveBroadcastService broadcasts,
+                               RescuerGeoService geo, NotificationDispatchService notifications) {
         this.jdbc = jdbc;
         this.messaging = messaging;
+        this.broadcasts = broadcasts;
+        this.geo = geo;
+        this.notifications = notifications;
     }
 
     // =========================================================== LIVE BROADCASTS
 
-    /**
-     * Publishes a new request (or a status change) to the rescuer live feed.
-     * Every online rescuer subscribed to /topic/requests.live receives this
-     * immediately, so no polling is needed for the incoming-request pop-up.
-     */
-    private void broadcastRequestEvent(String type, String requestId, Map<String, Object> request) {
-        Map<String, Object> event = new HashMap<>();
-        event.put("type", type);
-        event.put("requestId", requestId);
-        event.put("riderId", request.get("riderId"));
-        event.put("riderName", request.get("riderName"));
-        event.put("riderPhone", request.get("riderPhone") != null
-                ? request.get("riderPhone") : request.get("riderContact"));
-        event.put("issueType", request.get("issueType"));
-        event.put("notes", request.get("description") != null
-                ? request.get("description") : request.get("notes"));
-        event.put("addressLabel", request.get("addressLabel"));
-        event.put("latitude", request.get("latitude"));
-        event.put("longitude", request.get("longitude"));
-        event.put("radiusKm", request.get("radiusKm"));
-        event.put("feeType", request.get("feeType"));
-        Object quoted = request.get("feeAmount");
-        if (quoted == null || ((Number) quoted).doubleValue() <= 0) {
-            quoted = request.get("estimatedFee");
-        }
-        event.put("quotedFee", quoted);
-        event.put("createdAt", request.get("createdAt"));
-        event.put("status", request.get("status"));
-        messaging.convertAndSend("/topic/requests.live", event);
-    }
-
-    /** Publishes a compact status-only event so stale requests vanish from feeds. */
-    private void broadcastRequestStatus(String requestId, String status) {
-        Map<String, Object> event = new HashMap<>();
-        event.put("type", "STATUS_CHANGED");
-        event.put("requestId", requestId);
-        event.put("status", status);
-        messaging.convertAndSend("/topic/requests.live", event);
-    }
-
-    /**
-     * Publishes an acceptance/proximity event to the rider's per-request topic.
-     * Carries the fields the rider needs for the heads-up notification and the
-     * in-app banner (rescuer identity, type, ETA and distance).
-     */
-    private void broadcastRescueStatus(String requestId, String status) {
-        Map<String, Object> event = new HashMap<>();
-        event.put("type", status);
-        event.put("status", status);
-        event.put("requestId", requestId);
-
-        List<Map<String, Object>> reqs = jdbc.queryForList(
-                "SELECT * FROM rescue_requests WHERE request_id = ?", requestId);
-        if (reqs.isEmpty()) {
-            messaging.convertAndSend("/topic/rescue." + requestId, event);
-            return;
-        }
-        Map<String, Object> r = reqs.get(0);
-        double riderLat = dblOf(r.get("latitude"));
-        double riderLng = dblOf(r.get("longitude"));
-        event.put("riderLatitude", riderLat);
-        event.put("riderLongitude", riderLng);
-
-        String rescuerId = strOf(r.get("rescuer_id"));
-        if (rescuerId.isEmpty()) {
-            List<Map<String, Object>> accepted = jdbc.queryForList(
-                    "SELECT rescuer_id FROM responses WHERE request_id = ? AND status = 'ACCEPTED'",
-                    requestId);
-            if (!accepted.isEmpty()) {
-                rescuerId = strOf(accepted.get(0).get("rescuer_id"));
-            }
-        }
-        if (!rescuerId.isEmpty()) {
-            List<Map<String, Object>> rescuers = jdbc.queryForList(
-                    "SELECT rescuer_id, name, type, base_latitude, base_longitude "
-                            + "FROM rescuers WHERE rescuer_id = ?", rescuerId);
-            if (!rescuers.isEmpty()) {
-                Map<String, Object> rescuer = rescuers.get(0);
-                event.put("rescuerId", rescuerId);
-                event.put("rescuerName", strOf(rescuer.get("name")));
-                String type = strOf(rescuer.get("type"));
-                event.put("rescuerType", type.equalsIgnoreCase("shop") ? "Shop" : "Individual");
-                double km = haversineKm(
-                        dblOf(rescuer.get("base_latitude")),
-                        dblOf(rescuer.get("base_longitude")), riderLat, riderLng) * ROAD_FACTOR;
-                event.put("distanceKm", round2(km));
-                event.put("etaMinutes", Math.max(1, (int) Math.ceil(km / FALLBACK_KMH * 60.0)));
-            }
-        }
-        messaging.convertAndSend("/topic/rescue." + requestId, event);
-    }
-
-    private static String strOf(Object v) {
-        return v == null ? "" : String.valueOf(v);
-    }
-
-    private static double dblOf(Object v) {
-        return v instanceof Number ? ((Number) v).doubleValue() : 0.0;
-    }
-
-    private static double round2(double value) {
-        return Math.round(value * 100.0) / 100.0;
-    }
-
-    private static double haversineKm(double lat1, double lon1, double lat2, double lon2) {
-        final double r = 6371.0;
-        double dLat = Math.toRadians(lat2 - lat1);
-        double dLon = Math.toRadians(lon2 - lon1);
-        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
-                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
-                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        return 2 * r * Math.asin(Math.sqrt(a));
-    }
-
-    private static final double ROAD_FACTOR = 1.25;
-    private static final double FALLBACK_KMH = 25.0;
-
     // ================================================================== USERS
 
     @PutMapping("/users/{id}")
-    public ResponseEntity<Void> putUser(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> putUser(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                        HttpServletRequest http) {
+        requireSelf(http, id);
         try {
             jdbc.update(
                     "INSERT INTO users (user_id, full_name, contact_number, email, motorcycle_model, plate_number, role, device_token, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -203,11 +99,13 @@ public class McRescueApiController {
             fallback.put("role", "RIDER");
             return ResponseEntity.ok(fallback);
         }
-        return ResponseEntity.ok(userMap(rows.get(0)));
+        return ResponseEntity.ok(RowMappers.user(rows.get(0)));
     }
 
     @PutMapping("/users/{id}/deviceToken")
-    public ResponseEntity<Void> setUserDeviceToken(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> setUserDeviceToken(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                                   HttpServletRequest http) {
+        requireSelf(http, id);
         jdbc.update("UPDATE users SET device_token = ? WHERE user_id = ?", str(b, "deviceToken"), id);
         return ResponseEntity.ok().build();
     }
@@ -215,17 +113,19 @@ public class McRescueApiController {
     // ================================================================ RESCUERS
 
     @PutMapping("/rescuers/{id}")
-    public ResponseEntity<Void> putRescuer(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> putRescuer(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                           HttpServletRequest http) {
+        requireSelf(http, id);
         try {
             jdbc.update(
                     "INSERT INTO rescuers (rescuer_id, name, type, contact_number, services_offered, available, base_latitude, base_longitude, role, device_token, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    id, str(b, "name"), str(b, "type"), str(b, "contactNumber"), jsonArr(b.get("servicesOffered")),
+                    id, str(b, "name"), str(b, "type"), str(b, "contactNumber"), RowMappers.jsonArr(b.get("servicesOffered")),
                     boolv(b, "available"), dbl(b, "baseLatitude"), dbl(b, "baseLongitude"), str(b, "role"),
                     str(b, "deviceToken"), longv(b, "createdAt"));
         } catch (DataIntegrityViolationException e) {
             jdbc.update(
                     "UPDATE rescuers SET name=?, type=?, contact_number=?, services_offered=?, available=?, base_latitude=?, base_longitude=?, role=?, device_token=?, created_at=? WHERE rescuer_id=?",
-                    str(b, "name"), str(b, "type"), str(b, "contactNumber"), jsonArr(b.get("servicesOffered")),
+                    str(b, "name"), str(b, "type"), str(b, "contactNumber"), RowMappers.jsonArr(b.get("servicesOffered")),
                     boolv(b, "available"), dbl(b, "baseLatitude"), dbl(b, "baseLongitude"), str(b, "role"),
                     str(b, "deviceToken"), longv(b, "createdAt"), id);
         }
@@ -257,7 +157,7 @@ public class McRescueApiController {
                     latitude, longitude, latitude, longitude, radiusKm * 1000.0);
             List<Map<String, Object>> out = new ArrayList<>();
             for (Map<String, Object> r : rows) {
-                Map<String, Object> mapped = rescuerMap(r);
+                Map<String, Object> mapped = RowMappers.rescuer(r);
                 Object metres = r.get("distance_m");
                 mapped.put("distanceKm", metres instanceof Number
                         ? Math.round(((Number) metres).doubleValue() / 10.0) / 100.0
@@ -275,7 +175,7 @@ public class McRescueApiController {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM rescuers WHERE available = 1", new Object[0]);
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> r : rows) {
-            out.add(rescuerMap(r));
+            out.add(RowMappers.rescuer(r));
         }
         return ResponseEntity.ok(out);
     }
@@ -287,7 +187,7 @@ public class McRescueApiController {
         ensureRescuerRow(id);
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM rescuers WHERE rescuer_id = ?", id);
         if (!rows.isEmpty()) {
-            return ResponseEntity.ok(rescuerMap(rows.get(0)));
+            return ResponseEntity.ok(RowMappers.rescuer(rows.get(0)));
         }
         // Even if the write failed (stale schema / locked DB), return a default
         // profile with 200 so no caller ever sees a 404 or a crash.
@@ -311,80 +211,28 @@ public class McRescueApiController {
      * Idempotent: a no-op when the row is already present. Used by GET and by
      * the location endpoint so a fresh account can publish GPS immediately.
      */
-    private void ensureRescuerRow(String id) {
-        if (id == null || id.isBlank()) {
-            return;
-        }
-        try {
-            Integer count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM rescuers WHERE rescuer_id = ?", Integer.class, id);
-            if (count != null && count > 0) {
-                return;
-            }
-            String name = "Rescuer";
-            String contact = "";
-            try {
-                List<Map<String, Object>> users = jdbc.queryForList(
-                        "SELECT * FROM users WHERE user_id = ?", id);
-                if (!users.isEmpty()) {
-                    String uName = str(users.get(0), "full_name");
-                    if (!uName.isBlank()) {
-                        name = uName;
-                    }
-                    contact = str(users.get(0), "contact_number");
-                }
-            } catch (Exception ignored) {
-            }
-            jdbc.update(
-                    "INSERT INTO rescuers (rescuer_id, name, type, contact_number, services_offered, "
-                            + "available, base_latitude, base_longitude, role, device_token, created_at) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    id, name, "individual", contact, "[]", 0,
-                    0.0, 0.0, "RESCUER", "", System.currentTimeMillis());
-        } catch (Exception ignored) {
-            // Best effort - the caller still has a safe fallback.
-        }
-    }
-
     @PatchMapping("/rescuers/{id}/availability")
-    public ResponseEntity<Void> setAvailability(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> setAvailability(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                                HttpServletRequest http) {
+        requireSelf(http, id);
         // Ensure the row exists before toggling so "go online" never no-ops.
         ensureRescuerRow(id);
         boolean available = boolv(b, "available");
         jdbc.update("UPDATE rescuers SET available = ? WHERE rescuer_id = ?", available, id);
         // Broadcast the fresh online list so riders browsing get an instant update.
         try {
-            broadcastAvailableRescuersFromHere();
+            broadcasts.broadcastAvailableRescuers();
         } catch (Exception ignored) {
         }
         return ResponseEntity.ok().build();
     }
 
-    private void broadcastAvailableRescuersFromHere() {
-        List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT rescuer_id, name, type, contact_number, base_latitude, base_longitude "
-                        + "FROM rescuers WHERE available = 1");
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) {
-            Map<String, Object> m = new HashMap<>();
-            m.put("rescuerId", r.get("rescuer_id"));
-            m.put("name", r.get("name"));
-            m.put("type", r.get("type"));
-            m.put("contactNumber", r.get("contact_number"));
-            m.put("servicesOffered", new ArrayList<>());
-            m.put("available", true);
-            m.put("baseLatitude", r.get("base_latitude"));
-            m.put("baseLongitude", r.get("base_longitude"));
-            m.put("role", "RESCUER");
-            out.add(m);
-        }
-        messaging.convertAndSend("/topic/rescuers.available", out);
-    }
-
     @PatchMapping("/rescuers/{id}/location")
     public ResponseEntity<Void> updateLocation(@PathVariable("id") String id,
                                                @RequestParam("latitude") Double latitude,
-                                               @RequestParam("longitude") Double longitude) {
+                                               @RequestParam("longitude") Double longitude,
+                                               HttpServletRequest http) {
+        requireSelf(http, id);
         return applyRescuerLocation(id, latitude, longitude);
     }
 
@@ -392,7 +240,9 @@ public class McRescueApiController {
     @PutMapping("/rescuers/{id}/location")
     public ResponseEntity<Void> updateLocationPut(@PathVariable("id") String id,
                                                   @RequestParam("latitude") Double latitude,
-                                                  @RequestParam("longitude") Double longitude) {
+                                                  @RequestParam("longitude") Double longitude,
+                                                  HttpServletRequest http) {
+        requireSelf(http, id);
         return applyRescuerLocation(id, latitude, longitude);
     }
 
@@ -436,40 +286,10 @@ public class McRescueApiController {
     }
 
     /** Writes the SQL Server GEOGRAPHY point when the upgraded column exists. */
-    private void updateGeoLocation(String rescuerId, double latitude, double longitude) {
-        if (!hasGeoColumn() || latitude == 0.0 || longitude == 0.0) {
-            return;
-        }
-        try {
-            jdbc.update(
-                    "UPDATE rescuers SET geo_location = geography::Point(?, ?, 4326) WHERE rescuer_id = ?",
-                    latitude, longitude, rescuerId);
-        } catch (Exception ignored) {
-            // Older schema: latency matching still works through lat/lng.
-        }
-    }
-
-    private boolean hasGeoColumn() {
-        Boolean cached = geoColumnAvailable;
-        if (cached != null) {
-            return cached;
-        }
-        boolean available;
-        try {
-            Integer length = jdbc.queryForObject(
-                    "SELECT COL_LENGTH('rescuers', 'geo_location')", Integer.class);
-            // NOTE: COL_LENGTH returns -1 for variable-length columns such as
-            // GEOGRAPHY / NVARCHAR(MAX), so only null means "column missing".
-            available = length != null;
-        } catch (Exception e) {
-            available = false;
-        }
-        geoColumnAvailable = available;
-        return available;
-    }
-
     @PutMapping("/rescuers/{id}/deviceToken")
-    public ResponseEntity<Void> setRescuerDeviceToken(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> setRescuerDeviceToken(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                                      HttpServletRequest http) {
+        requireSelf(http, id);
         jdbc.update("UPDATE rescuers SET device_token = ? WHERE rescuer_id = ?", str(b, "deviceToken"), id);
         return ResponseEntity.ok().build();
     }
@@ -477,7 +297,15 @@ public class McRescueApiController {
     // ================================================================== REQUESTS
 
     @PostMapping("/requests")
-    public String createRequest(@RequestBody Map<String, Object> b) throws Exception {
+    public String createRequest(@RequestBody Map<String, Object> b, HttpServletRequest http) throws Exception {
+        String authUser = authUser(http);
+        String bodyRider = str(b, "riderId");
+        if (!bodyRider.isBlank() && !bodyRider.equals(authUser)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Forbidden");
+        }
+        if (bodyRider.isBlank()) {
+            b.put("riderId", authUser);
+        }
         String requestId = idOr(b, "requestId", "req_");
         try {
             jdbc.update(
@@ -502,7 +330,7 @@ public class McRescueApiController {
             // Columns not present yet - the payload still carries the values.
         }
         // Instant live feed: push the full request to every online rescuer.
-        broadcastRequestEvent("REQUEST_CREATED", requestId, b);
+        broadcasts.broadcastRequestEvent("REQUEST_CREATED", requestId, b);
         return objectMapper.writeValueAsString(requestId);
     }
 
@@ -521,14 +349,18 @@ public class McRescueApiController {
             fallback.put("rescuerLongitude", 0.0);
             return ResponseEntity.ok(fallback);
         }
-        return ResponseEntity.ok(requestMap(rows.get(0)));
+        return ResponseEntity.ok(RowMappers.request(rows.get(0)));
     }
 
     @GetMapping("/requests/rider/{riderId}")
-    public ResponseEntity<List<Map<String, Object>>> getRequestsForRider(@PathVariable("riderId") String riderId) {
+    public ResponseEntity<List<Map<String, Object>>> getRequestsForRider(@PathVariable("riderId") String riderId,
+                                                                         HttpServletRequest http) {
+        if (!authUser(http).equals(riderId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM rescue_requests WHERE rider_id = ?", riderId);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) out.add(requestMap(r));
+        for (Map<String, Object> r : rows) out.add(RowMappers.request(r));
         return ResponseEntity.ok(out);
     }
 
@@ -536,23 +368,40 @@ public class McRescueApiController {
     public ResponseEntity<List<Map<String, Object>>> getPendingRequests() {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM rescue_requests WHERE status = 'PENDING'", new Object[0]);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) out.add(requestMap(r));
+        for (Map<String, Object> r : rows) out.add(RowMappers.request(r));
         return ResponseEntity.ok(out);
     }
 
     @PatchMapping("/requests/{id}/status")
-    public ResponseEntity<Void> updateRequestStatus(@PathVariable("id") String id, @RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> updateRequestStatus(@PathVariable("id") String id, @RequestBody Map<String, Object> b,
+                                                    HttpServletRequest http) {
         String status = str(b, "status");
+        if (!RequestLifecycle.isKnownStatus(status)) {
+            return ResponseEntity.badRequest().build();
+        }
+        Map<String, Object> row = loadRequestRow(id);
+        if (row == null) {
+            return ResponseEntity.notFound().build();
+        }
+        String current = GeoMath.strOf(row.get("status"));
+        if (!RequestLifecycle.isLegalEdge(current, status)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        }
+        String riderId = GeoMath.strOf(row.get("rider_id"));
+        String rescuerId = GeoMath.strOf(row.get("rescuer_id"));
+        if (!RequestLifecycle.isActorAllowed(status, authUser(http), riderId, rescuerId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         jdbc.update("UPDATE rescue_requests SET status = ?, updated_at = ? WHERE request_id = ?",
                 status, longv(b, "updatedAt"), id);
-        broadcastRequestStatus(id, status);
+        broadcasts.broadcastRequestStatus(id, status);
         // Acceptance / en-route / completion events reach the rider's live topic
         // so the heads-up notification and in-app banner fire immediately.
         if ("ACCEPTED".equalsIgnoreCase(status)
                 || "EN_ROUTE".equalsIgnoreCase(status)
                 || "COMPLETED".equalsIgnoreCase(status)
                 || "CANCELLED".equalsIgnoreCase(status)) {
-            broadcastRescueStatus(id, status);
+            broadcasts.broadcastRescueStatus(id, status);
         }
         return ResponseEntity.ok().build();
     }
@@ -568,19 +417,32 @@ public class McRescueApiController {
     @PostMapping("/requests/{id}/accept")
     public ResponseEntity<Map<String, Object>> acceptRequest(
             @PathVariable("id") String id,
-            @RequestBody Map<String, Object> b
+            @RequestBody Map<String, Object> b,
+            HttpServletRequest http
     ) {
         String status = "ACCEPTED";
-        // Accept either the rescuer id or the generic user id: on a fresh
-        // account either may be what the client has.
-        String rescuerId = str(b, "rescuerId");
-        if (rescuerId.isBlank()) {
-            rescuerId = str(b, "userId");
+        // Identity comes from the validated token, never the body: a body id
+        // that disagrees with the token is a tamper attempt.
+        String rescuerId = authUser(http);
+        String bodyRescuer = str(b, "rescuerId");
+        if (!bodyRescuer.isBlank() && !bodyRescuer.equals(rescuerId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         String rescuerName = str(b, "rescuerName");
         String rescuerPhone = str(b, "rescuerPhone");
         double rescuerLat = dbl(b, "latitude");
         double rescuerLng = dbl(b, "longitude");
+        if (rescuerLat == 0.0 && rescuerLng == 0.0) {
+            return ResponseEntity.badRequest().build();
+        }
+        List<Map<String, Object>> rescuerRows = jdbc.queryForList(
+                "SELECT available FROM rescuers WHERE rescuer_id = ?", rescuerId);
+        if (rescuerRows.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!boolObj(rescuerRows.get(0).get("available"))) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        }
 
         long now = System.currentTimeMillis();
         int changed = jdbc.update(
@@ -602,17 +464,25 @@ public class McRescueApiController {
         }
 
         List<Map<String, Object>> reqRows = jdbc.queryForList(
-                "SELECT latitude, longitude FROM rescue_requests WHERE request_id = ?", id);
-        double riderLat = reqRows.isEmpty() ? 0.0 : dblOf(reqRows.get(0).get("latitude"));
-        double riderLng = reqRows.isEmpty() ? 0.0 : dblOf(reqRows.get(0).get("longitude"));
-        double distanceKm = round2(haversineKm(rescuerLat, rescuerLng, riderLat, riderLng) * ROAD_FACTOR);
+                "SELECT latitude, longitude, radius_km FROM rescue_requests WHERE request_id = ?", id);
+        double riderLat = reqRows.isEmpty() ? 0.0 : GeoMath.dblOf(reqRows.get(0).get("latitude"));
+        double riderLng = reqRows.isEmpty() ? 0.0 : GeoMath.dblOf(reqRows.get(0).get("longitude"));
+        double radiusKm = reqRows.isEmpty() ? 1.0 : GeoMath.dblOf(reqRows.get(0).get("radius_km"));
+        double distanceKm = GeoMath.round2(GeoMath.haversineKm(rescuerLat, rescuerLng, riderLat, riderLng) * GeoMath.ROAD_FACTOR);
 
         String rescuerType = "individual";
         List<Map<String, Object>> typeRows = jdbc.queryForList(
                 "SELECT type FROM rescuers WHERE rescuer_id = ?", rescuerId);
-        if (!typeRows.isEmpty() && !strOf(typeRows.get(0).get("type")).isBlank()) {
-            rescuerType = strOf(typeRows.get(0).get("type"));
+        if (!typeRows.isEmpty() && !GeoMath.strOf(typeRows.get(0).get("type")).isBlank()) {
+            rescuerType = GeoMath.strOf(typeRows.get(0).get("type"));
         }
+
+        // Server-authoritative fare: recomputed from tier + server distance.
+        // A FREE offer from the rescuer stays free; any client-supplied amount
+        // is ignored.
+        boolean free = FareCalculator.isFree(str(b, "feeType"));
+        double fare = FareCalculator.fare(radiusKm, distanceKm, free);
+        String feeTypeOut = free ? "FREE" : "WITH_FEE";
 
         // The response row is part of the same transaction as the status flip.
         jdbc.update(
@@ -620,18 +490,19 @@ public class McRescueApiController {
                         + "rescuer_contact, distance_km, fee_type, fee_amount, status, created_at) "
                         + "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 idOr(b, "responseId", "resp_"), id, rescuerId, rescuerName, rescuerType,
-                rescuerPhone, distanceKm, str(b, "feeType"), dbl(b, "feeAmount"), status, now);
+                rescuerPhone, distanceKm, feeTypeOut, fare, status, now);
 
         // Also keep the rescuers row fresh so future lookups agree.
         if (!rescuerId.isEmpty() && (rescuerLat != 0.0 || rescuerLng != 0.0)) {
             jdbc.update("UPDATE rescuers SET base_latitude=?, base_longitude=? WHERE rescuer_id=?",
                     rescuerLat, rescuerLng, rescuerId);
+            updateGeoLocation(rescuerId, rescuerLat, rescuerLng);
         }
 
         final Map<String, Object> updated = new HashMap<>();
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM rescue_requests WHERE request_id = ?", id);
         if (!rows.isEmpty()) {
-            updated.putAll(requestMap(rows.get(0)));
+            updated.putAll(RowMappers.request(rows.get(0)));
         }
         updated.put("requestId", id);
         updated.put("status", status);
@@ -640,7 +511,7 @@ public class McRescueApiController {
 
         final Runnable publish = () -> {
             // Feed: drop it from every rescuer's live list.
-            broadcastRequestStatus(id, status);
+            broadcasts.broadcastRequestStatus(id, status);
             // Rider: full updated request (identity, coordinates) on the per-request topic.
             messaging.convertAndSend("/topic/rescue." + id, updated);
         };
@@ -660,16 +531,41 @@ public class McRescueApiController {
     }
 
     @DeleteMapping("/requests/{id}")
-    public ResponseEntity<Void> deleteRequest(@PathVariable("id") String id) {
+    public ResponseEntity<Void> deleteRequest(@PathVariable("id") String id, HttpServletRequest http) {
+        Map<String, Object> row = loadRequestRow(id);
+        if (row != null && !authUser(http).equals(GeoMath.strOf(row.get("rider_id")))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         jdbc.update("DELETE FROM rescue_requests WHERE request_id = ?", id);
-        broadcastRequestStatus(id, "REMOVED");
+        broadcasts.broadcastRequestStatus(id, "REMOVED");
         return ResponseEntity.ok().build();
     }
 
     // ================================================================ RESPONSES
 
     @PostMapping("/responses")
-    public ResponseEntity<Void> createResponse(@RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> createResponse(@RequestBody Map<String, Object> b, HttpServletRequest http) {
+        String authUser = authUser(http);
+        String bodyRescuer = str(b, "rescuerId");
+        if (!bodyRescuer.isBlank() && !bodyRescuer.equals(authUser)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        b.put("rescuerId", authUser);
+        // Server-recompute distance + fare when request and rescuer rows are
+        // available; fall back to client values only if they are not.
+        Map<String, Object> reqRow = loadRequestRow(str(b, "requestId"));
+        List<Map<String, Object>> rescuerRows = jdbc.queryForList(
+                "SELECT base_latitude, base_longitude FROM rescuers WHERE rescuer_id = ?", authUser);
+        if (reqRow != null && !rescuerRows.isEmpty()) {
+            double dist = GeoMath.round2(GeoMath.haversineKm(
+                    GeoMath.dblOf(rescuerRows.get(0).get("base_latitude")),
+                    GeoMath.dblOf(rescuerRows.get(0).get("base_longitude")),
+                    GeoMath.dblOf(reqRow.get("latitude")), GeoMath.dblOf(reqRow.get("longitude"))) * GeoMath.ROAD_FACTOR);
+            boolean free = FareCalculator.isFree(str(b, "feeType"));
+            b.put("distanceKm", dist);
+            b.put("feeType", free ? "FREE" : "WITH_FEE");
+            b.put("feeAmount", FareCalculator.fare(GeoMath.dblOf(reqRow.get("radius_km")), dist, free));
+        }
         String responseId = idOr(b, "responseId", "resp_");
         try {
             jdbc.update(
@@ -691,33 +587,64 @@ public class McRescueApiController {
     public ResponseEntity<List<Map<String, Object>>> getResponses(@RequestParam("requestId") String requestId) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM responses WHERE request_id = ?", requestId);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) out.add(responseMap(r));
+        for (Map<String, Object> r : rows) out.add(RowMappers.response(r));
         return ResponseEntity.ok(out);
     }
 
+    @Transactional
     @PostMapping("/responses/{id}/accept")
-    public ResponseEntity<Void> acceptResponse(@PathVariable("id") String id, @RequestParam("rescuerId") String rescuerId) {
-        jdbc.update("UPDATE responses SET status = 'ACCEPTED' WHERE response_id = ?", id);
+    public ResponseEntity<Void> acceptResponse(@PathVariable("id") String id, @RequestParam("rescuerId") String rescuerId,
+                                               HttpServletRequest http) {
+        List<Map<String, Object>> respRows = jdbc.queryForList(
+                "SELECT request_id, rescuer_id FROM responses WHERE response_id = ?", id);
+        if (respRows.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        String requestId0 = GeoMath.strOf(respRows.get(0).get("request_id"));
+        if (!rescuerId.equals(GeoMath.strOf(respRows.get(0).get("rescuer_id")))) {
+            return ResponseEntity.badRequest().build();
+        }
+        Map<String, Object> reqRow = loadRequestRow(requestId0);
+        if (reqRow == null) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!authUser(http).equals(GeoMath.strOf(reqRow.get("rider_id")))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        // Conditional flips: exactly the first acceptance (by anyone) wins.
+        int respChanged = jdbc.update(
+                "UPDATE responses SET status = 'ACCEPTED' WHERE response_id = ? AND status = 'PENDING'", id);
+        if (respChanged == 0) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        }
         // Store the matched rescuer on the request too: the REST location
         // fallback and the live-tracking screen both look it up from here.
-        jdbc.update("UPDATE rescue_requests SET status = 'ACCEPTED', rescuer_id = ?, updated_at = ? "
-                        + "WHERE request_id = (SELECT request_id FROM responses WHERE response_id = ?)",
-                rescuerId, System.currentTimeMillis(), id);
+        int reqChanged = jdbc.update("UPDATE rescue_requests SET status = 'ACCEPTED', rescuer_id = ?, updated_at = ? "
+                        + "WHERE request_id = ? AND status = 'PENDING'",
+                rescuerId, System.currentTimeMillis(), requestId0);
+        if (reqChanged == 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Request already taken");
+        }
 
         // Resolve the request id and fan out to both live topics: the feed drops
         // the request, the rider gets the acceptance notification.
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT request_id FROM responses WHERE response_id = ?", id);
         if (!rows.isEmpty()) {
-            String requestId = strOf(rows.get(0).get("request_id"));
-            broadcastRequestStatus(requestId, "ACCEPTED");
-            broadcastRescueStatus(requestId, "ACCEPTED");
+            String requestId = GeoMath.strOf(rows.get(0).get("request_id"));
+            broadcasts.broadcastRequestStatus(requestId, "ACCEPTED");
+            broadcasts.broadcastRescueStatus(requestId, "ACCEPTED");
         }
         return ResponseEntity.ok().build();
     }
 
     @DeleteMapping("/responses/{id}")
-    public ResponseEntity<Void> deleteResponse(@PathVariable("id") String id) {
+    public ResponseEntity<Void> deleteResponse(@PathVariable("id") String id, HttpServletRequest http) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT rescuer_id FROM responses WHERE response_id = ?", id);
+        if (!rows.isEmpty() && !authUser(http).equals(GeoMath.strOf(rows.get(0).get("rescuer_id")))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         jdbc.update("DELETE FROM responses WHERE response_id = ?", id);
         return ResponseEntity.ok().build();
     }
@@ -734,7 +661,19 @@ public class McRescueApiController {
     // ================================================================ MESSAGES
 
     @PostMapping("/messages")
-    public ResponseEntity<Void> sendMessage(@RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> sendMessage(@RequestBody Map<String, Object> b, HttpServletRequest http) {
+        String authUser = authUser(http);
+        String bodySender = str(b, "senderId");
+        if (!bodySender.isBlank() && !bodySender.equals(authUser)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        b.put("senderId", authUser);
+        Map<String, Object> reqRow = loadRequestRow(str(b, "requestId"));
+        if (reqRow != null
+                && !authUser.equals(GeoMath.strOf(reqRow.get("rider_id")))
+                && !authUser.equals(GeoMath.strOf(reqRow.get("rescuer_id")))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         String messageId = idOr(b, "messageId", "msg_");
         try {
             jdbc.update(
@@ -754,12 +693,25 @@ public class McRescueApiController {
     public ResponseEntity<List<Map<String, Object>>> getMessages(@RequestParam("requestId") String requestId) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM messages WHERE request_id = ? ORDER BY created_at ASC", requestId);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) out.add(messageMap(r));
+        for (Map<String, Object> r : rows) out.add(RowMappers.message(r));
         return ResponseEntity.ok(out);
     }
 
     @DeleteMapping("/messages/{id}")
-    public ResponseEntity<Void> deleteMessage(@PathVariable("id") String id) {
+    public ResponseEntity<Void> deleteMessage(@PathVariable("id") String id, HttpServletRequest http) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT sender_id, request_id FROM messages WHERE message_id = ?", id);
+        if (!rows.isEmpty()) {
+            String authUser = authUser(http);
+            boolean isSender = authUser.equals(GeoMath.strOf(rows.get(0).get("sender_id")));
+            Map<String, Object> reqRow = loadRequestRow(GeoMath.strOf(rows.get(0).get("request_id")));
+            boolean isParticipant = reqRow != null
+                    && (authUser.equals(GeoMath.strOf(reqRow.get("rider_id")))
+                    || authUser.equals(GeoMath.strOf(reqRow.get("rescuer_id"))));
+            if (!isSender && !isParticipant) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            }
+        }
         jdbc.update("DELETE FROM messages WHERE message_id = ?", id);
         return ResponseEntity.ok().build();
     }
@@ -767,8 +719,12 @@ public class McRescueApiController {
     // ============================================================ NOTIFICATIONS
 
     @PostMapping("/notifications")
-    public ResponseEntity<Void> dispatchForRequest(@RequestBody Map<String, Object> b) {
+    public ResponseEntity<Void> dispatchForRequest(@RequestBody Map<String, Object> b, HttpServletRequest http) {
         Map<String, Object> req = (Map<String, Object>) b.get("request");
+        String bodyRider = str(req, "riderId");
+        if (!bodyRider.isBlank() && !bodyRider.equals(authUser(http))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         String requestId = str(req, "requestId");
         String riderId = str(req, "riderId");
         String riderName = str(req, "riderName");
@@ -779,49 +735,57 @@ public class McRescueApiController {
                 matches.add(o);
             }
         }
-        for (Object m : matches) {
-            Map<String, Object> match = (Map<String, Object>) m;
-            String rescuerId = str(match, "rescuerId");
-            Double distanceKm = match.get("distanceKm") instanceof Number ? ((Number) match.get("distanceKm")).doubleValue() : 0.0;
-            Double estimatedFee = match.get("estimatedFee") instanceof Number ? ((Number) match.get("estimatedFee")).doubleValue() : 0.0;
-            String notificationId = requestId + "_" + rescuerId;
-            try {
-                jdbc.update(
-                        "INSERT INTO notifications (notification_id, request_id, rescuer_id, rider_id, rider_name, title, body, distance_km, estimated_fee, [read], created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        notificationId, requestId, rescuerId, riderId, riderName, "Rescue request nearby",
-                        str(req, "issueType") + " - " + distanceKm + " km away. Estimated " + estimatedFee, distanceKm, estimatedFee, false, System.currentTimeMillis());
-            } catch (DataIntegrityViolationException e) {
-                jdbc.update(
-                        "UPDATE notifications SET request_id=?, rescuer_id=?, rider_id=?, rider_name=?, title=?, body=?, distance_km=?, estimated_fee=?, created_at=? WHERE notification_id=?",
-                        requestId, rescuerId, riderId, riderName, "Rescue request nearby",
-                        str(req, "issueType") + " - " + distanceKm + " km away. Estimated " + estimatedFee, distanceKm, estimatedFee, System.currentTimeMillis(), notificationId);
-            }
-        }
+        notifications.dispatch(requestId, riderId, riderName, str(req, "issueType"), matches);
         return ResponseEntity.ok().build();
     }
 
     @GetMapping("/notifications")
-    public ResponseEntity<List<Map<String, Object>>> getNotificationsForRescuer(@RequestParam("rescuerId") String rescuerId) {
+    public ResponseEntity<List<Map<String, Object>>> getNotificationsForRescuer(@RequestParam("rescuerId") String rescuerId,
+                                                                               HttpServletRequest http) {
+        if (!authUser(http).equals(rescuerId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM notifications WHERE rescuer_id = ? AND [read] = 0", rescuerId);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> r : rows) out.add(notificationMap(r));
+        for (Map<String, Object> r : rows) out.add(RowMappers.notification(r));
         return ResponseEntity.ok(out);
     }
 
     @PatchMapping("/notifications/{id}/read")
-    public ResponseEntity<Void> markNotificationRead(@PathVariable("id") String id) {
+    public ResponseEntity<Void> markNotificationRead(@PathVariable("id") String id, HttpServletRequest http) {
+        if (!ownsNotification(id, http)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         jdbc.update("UPDATE notifications SET [read] = 1 WHERE notification_id = ?", id);
         return ResponseEntity.ok().build();
     }
 
     @DeleteMapping("/notifications/{id}")
-    public ResponseEntity<Void> deleteNotification(@PathVariable("id") String id) {
+    public ResponseEntity<Void> deleteNotification(@PathVariable("id") String id, HttpServletRequest http) {
+        if (!ownsNotification(id, http)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         jdbc.update("DELETE FROM notifications WHERE notification_id = ?", id);
         return ResponseEntity.ok().build();
     }
 
     // ================================================================== HELPERS
+
+
+    // ---- S7 delegation shims (bodies extracted to GeoMath / RescuerGeoService) ----
+
+    private void ensureRescuerRow(String id) {
+        geo.ensureRescuerRow(id);
+    }
+
+    private void updateGeoLocation(String rescuerId, double latitude, double longitude) {
+        geo.syncGeo(rescuerId, latitude, longitude);
+    }
+
+    private boolean hasGeoColumn() {
+        return geo.hasGeoColumn();
+    }
 
     private String rescuerDeviceToken(String rescuerId) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT device_token FROM rescuers WHERE rescuer_id = ?", rescuerId);
@@ -858,149 +822,38 @@ public class McRescueApiController {
         return v instanceof Boolean ? (Boolean) v : false;
     }
 
-    private String jsonArr(Object v) {
-        if (v instanceof List) {
-            try {
-                return objectMapper.writeValueAsString(v);
-            } catch (Exception e) {
-                return "[]";
-            }
+    // ------------------------------------------------------------ auth helpers
+
+    /** Authenticated user id set by TokenAuthFilter (never null on protected paths). */
+    private String authUser(HttpServletRequest request) {
+        Object v = request == null ? null : request.getAttribute("authUserId");
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    private void requireSelf(HttpServletRequest request, String id) {
+        if (!authUser(request).equals(id)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Forbidden");
         }
-        if (v instanceof String) {
-            String s = ((String) v).trim();
-            if (s.startsWith("[")) {
-                return s;
-            }
-        }
-        return "[]";
     }
 
-    private List<String> strList(Object v) {
-        List<String> out = new ArrayList<>();
-        if (v instanceof List) {
-            for (Object o : (List<?>) v) {
-                out.add(String.valueOf(o));
-            }
-            return out;
-        }
-        if (v instanceof String) {
-            String s = ((String) v).trim();
-            if (s.startsWith("[")) {
-                try {
-                    return objectMapper.readValue(s, new TypeReference<List<String>>() {});
-                } catch (Exception e) {
-                    return new ArrayList<>();
-                }
-            }
-            if (!s.isEmpty()) {
-                out.add(s);
-            }
-        }
-        return out;
+    private Map<String, Object> loadRequestRow(String requestId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT * FROM rescue_requests WHERE request_id = ?", requestId);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
-    private Map<String, Object> userMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("userId", r.get("user_id"));
-        out.put("fullName", r.get("full_name"));
-        out.put("contactNumber", r.get("contact_number"));
-        out.put("email", r.get("email"));
-        out.put("motorcycleModel", r.get("motorcycle_model"));
-        out.put("plateNumber", r.get("plate_number"));
-        out.put("role", r.get("role"));
-        out.put("deviceToken", r.get("device_token"));
-        out.put("createdAt", r.get("created_at"));
-        return out;
+    private boolean ownsNotification(String notificationId, HttpServletRequest http) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT rescuer_id FROM notifications WHERE notification_id = ?", notificationId);
+        return rows.isEmpty() || authUser(http).equals(GeoMath.strOf(rows.get(0).get("rescuer_id")));
     }
 
-    private Map<String, Object> rescuerMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("rescuerId", r.get("rescuer_id"));
-        out.put("name", r.get("name"));
-        out.put("type", r.get("type"));
-        out.put("contactNumber", r.get("contact_number"));
-        out.put("servicesOffered", strList(r.get("services_offered")));
-        out.put("available", r.get("available"));
-        out.put("baseLatitude", r.get("base_latitude"));
-        out.put("baseLongitude", r.get("base_longitude"));
-        out.put("role", r.get("role"));
-        out.put("deviceToken", r.get("device_token"));
-        out.put("createdAt", r.get("created_at"));
-        return out;
+    private boolean boolObj(Object v) {
+        if (v instanceof Boolean b) return b;
+        if (v instanceof Number n) return n.intValue() != 0;
+        return v != null && ("true".equalsIgnoreCase(String.valueOf(v))
+                || "1".equals(String.valueOf(v)));
     }
 
-    private Map<String, Object> requestMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("requestId", r.get("request_id"));
-        out.put("riderId", r.get("rider_id"));
-        out.put("riderName", r.get("rider_name"));
-        out.put("riderContact", r.get("rider_contact"));
-        out.put("riderPhone", r.get("rider_phone") != null
-                ? r.get("rider_phone") : r.get("rider_contact"));
-        out.put("rescuerId", r.get("rescuer_id"));
-        out.put("rescuerName", r.get("rescuer_name"));
-        out.put("rescuerPhone", r.get("rescuer_phone"));
-        out.put("rescuerLatitude", r.get("rescuer_latitude"));
-        out.put("rescuerLongitude", r.get("rescuer_longitude"));
-        out.put("status", r.get("status"));
-        out.put("issueType", r.get("issue_type"));
-        out.put("description", r.get("description"));
-        out.put("notes", r.get("description"));
-        out.put("addressLabel", r.get("address_label"));
-        out.put("latitude", r.get("latitude"));
-        out.put("longitude", r.get("longitude"));
-        out.put("radiusKm", r.get("radius_km"));
-        out.put("radiusTier", r.get("radius_tier"));
-        out.put("estimatedFee", r.get("estimated_fee"));
-        out.put("feeType", r.get("fee_type"));
-        out.put("feeAmount", r.get("fee_amount"));
-        out.put("createdAt", r.get("created_at"));
-        out.put("updatedAt", r.get("updated_at"));
-        return out;
-    }
-
-    private Map<String, Object> responseMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("responseId", r.get("response_id"));
-        out.put("requestId", r.get("request_id"));
-        out.put("rescuerId", r.get("rescuer_id"));
-        out.put("rescuerName", r.get("rescuer_name"));
-        out.put("rescuerType", r.get("rescuer_type"));
-        out.put("rescuerContact", r.get("rescuer_contact"));
-        out.put("distanceKm", r.get("distance_km"));
-        out.put("feeType", r.get("fee_type"));
-        out.put("feeAmount", r.get("fee_amount"));
-        out.put("status", r.get("status"));
-        out.put("createdAt", r.get("created_at"));
-        return out;
-    }
-
-    private Map<String, Object> messageMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("messageId", r.get("message_id"));
-        out.put("requestId", r.get("request_id"));
-        out.put("senderId", r.get("sender_id"));
-        out.put("senderName", r.get("sender_name"));
-        out.put("text", r.get("text"));
-        out.put("deliveryState", r.get("delivery_state"));
-        out.put("createdAt", r.get("created_at"));
-        return out;
-    }
-
-    private Map<String, Object> notificationMap(Map<String, Object> r) {
-        Map<String, Object> out = new HashMap<>();
-        out.put("notificationId", r.get("notification_id"));
-        out.put("requestId", r.get("request_id"));
-        out.put("rescuerId", r.get("rescuer_id"));
-        out.put("riderId", r.get("rider_id"));
-        out.put("riderName", r.get("rider_name"));
-        out.put("title", r.get("title"));
-        out.put("body", r.get("body"));
-        out.put("distanceKm", r.get("distance_km"));
-        out.put("estimatedFee", r.get("estimated_fee"));
-        out.put("read", r.get("read"));
-        out.put("createdAt", r.get("created_at"));
-        return out;
-    }
 
 }

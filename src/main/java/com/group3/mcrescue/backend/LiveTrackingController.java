@@ -9,7 +9,6 @@ import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -43,13 +42,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * carrier NATs).</p>
  */
 @RestController
-@CrossOrigin(originPatterns = "*")
 public class LiveTrackingController {
 
     private static final Logger log = LoggerFactory.getLogger(LiveTrackingController.class);
 
     private final SimpMessagingTemplate messaging;
     private final JdbcTemplate jdbc;
+    private final RescuerGeoService geo;
 
     /** Latest known ping per rescuer (used for late joiners + DB flush). */
     private final Map<String, TrackedLocation> latestByRescuer = new ConcurrentHashMap<>();
@@ -57,11 +56,29 @@ public class LiveTrackingController {
     /** Rescuers whose in-memory position is newer than what SQL Server holds. */
     private final Map<String, Boolean> pendingFlush = new ConcurrentHashMap<>();
 
-    private volatile Boolean geoColumnAvailable;
-
-    public LiveTrackingController(SimpMessagingTemplate messaging, JdbcTemplate jdbc) {
+    public LiveTrackingController(SimpMessagingTemplate messaging, JdbcTemplate jdbc, RescuerGeoService geo) {
         this.messaging = messaging;
         this.jdbc = jdbc;
+        this.geo = geo;
+    }
+
+    private static String authUser(jakarta.servlet.http.HttpServletRequest http) {
+        Object v = http == null ? null : http.getAttribute("authUserId");
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    private boolean isAssignedRescuer(String requestId, String userId) {
+        if (requestId == null || requestId.isBlank() || userId == null || userId.isBlank()) return false;
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT rescuer_id FROM rescue_requests WHERE request_id = ?", requestId);
+        return !rows.isEmpty() && userId.equals(String.valueOf(rows.get(0).get("rescuer_id")));
+    }
+
+    private boolean isRequestRider(String requestId, String userId) {
+        if (requestId == null || requestId.isBlank() || userId == null || userId.isBlank()) return false;
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT rider_id FROM rescue_requests WHERE request_id = ?", requestId);
+        return !rows.isEmpty() && userId.equals(String.valueOf(rows.get(0).get("rider_id")));
     }
 
     // ------------------------------------------------------------ ingestion
@@ -91,8 +108,12 @@ public class LiveTrackingController {
     @PostMapping("/tracking/{requestId}/location")
     public ResponseEntity<TrackedLocation> onHttpPing(
             @PathVariable("requestId") String requestId,
-            @RequestBody TrackedLocation ping
+            @RequestBody TrackedLocation ping,
+            jakarta.servlet.http.HttpServletRequest http
     ) {
+        if (!isAssignedRescuer(requestId, authUser(http))) {
+            return ResponseEntity.status(403).build();
+        }
         return ResponseEntity.ok(accept(requestId, ping));
     }
 
@@ -104,13 +125,20 @@ public class LiveTrackingController {
     @PostMapping("/rescuers/{id}/location")
     public ResponseEntity<TrackedLocation> onHttpRescuerLocation(
             @PathVariable("id") String id,
-            @RequestBody TrackedLocation ping
+            @RequestBody TrackedLocation ping,
+            jakarta.servlet.http.HttpServletRequest http
     ) {
         if (ping == null) {
             return ResponseEntity.badRequest().build();
         }
+        if (!authUser(http).equals(id)) {
+            return ResponseEntity.status(403).build();
+        }
         ping.setRescuerId(id);
         String requestId = ping.getRequestId() == null ? "" : ping.getRequestId();
+        if (!isAssignedRescuer(requestId, id)) {
+            return ResponseEntity.status(403).build();
+        }
         return ResponseEntity.ok(accept(requestId, ping));
     }
 
@@ -138,10 +166,14 @@ public class LiveTrackingController {
     @PostMapping("/tracking/{requestId}/rider")
     public ResponseEntity<RiderLocation> onHttpRiderLocation(
             @PathVariable("requestId") String requestId,
-            @RequestBody RiderLocation ping
+            @RequestBody RiderLocation ping,
+            jakarta.servlet.http.HttpServletRequest http
     ) {
         if (ping == null) {
             return ResponseEntity.badRequest().build();
+        }
+        if (!isRequestRider(requestId, authUser(http))) {
+            return ResponseEntity.status(403).build();
         }
         ping.setRequestId(requestId);
         ping.setTimestamp(ping.getTimestamp() <= 0 ? System.currentTimeMillis() : ping.getTimestamp());
@@ -192,17 +224,10 @@ public class LiveTrackingController {
                 continue;
             }
             try {
-                if (hasGeoColumn()) {
-                    jdbc.update(
-                            "UPDATE rescuers SET base_latitude = ?, base_longitude = ?, "
-                                    + "geo_location = geography::Point(?, ?, 4326) WHERE rescuer_id = ?",
-                            ping.getLatitude(), ping.getLongitude(),
-                            ping.getLatitude(), ping.getLongitude(), rescuerId);
-                } else {
-                    jdbc.update(
-                            "UPDATE rescuers SET base_latitude = ?, base_longitude = ? WHERE rescuer_id = ?",
-                            ping.getLatitude(), ping.getLongitude(), rescuerId);
-                }
+                jdbc.update(
+                        "UPDATE rescuers SET base_latitude = ?, base_longitude = ? WHERE rescuer_id = ?",
+                        ping.getLatitude(), ping.getLongitude(), rescuerId);
+                geo.syncGeo(rescuerId, ping.getLatitude(), ping.getLongitude());
                 pendingFlush.remove(rescuerId);
             } catch (Exception e) {
                 log.warn("Could not persist live location for rescuer {} (will retry): {}",
@@ -264,22 +289,4 @@ public class LiveTrackingController {
         }
     }
 
-    private boolean hasGeoColumn() {
-        Boolean cached = geoColumnAvailable;
-        if (cached != null) {
-            return cached;
-        }
-        boolean available;
-        try {
-            Integer length = jdbc.queryForObject(
-                    "SELECT COL_LENGTH('rescuers', 'geo_location')", Integer.class);
-            // NOTE: COL_LENGTH returns -1 for variable-length columns such as
-            // GEOGRAPHY / NVARCHAR(MAX), so only null means "column missing".
-            available = length != null;
-        } catch (Exception e) {
-            available = false;
-        }
-        geoColumnAvailable = available;
-        return available;
-    }
 }

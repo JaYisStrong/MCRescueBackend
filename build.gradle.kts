@@ -22,6 +22,9 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-websocket")
     implementation("org.springframework.security:spring-security-crypto:6.2.4")
     implementation("com.microsoft.sqlserver:mssql-jdbc:12.8.2.jre11")
+    testImplementation("org.springframework.boot:spring-boot-starter-test")
+    // Required by Gradle 9 test workers to bootstrap the JUnit Platform.
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 tasks.withType<Test> {

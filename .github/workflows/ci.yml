@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret-pattern scan
+        run: |
+          set -euo pipefail
+          matches=$(git ls-files -z | xargs -0 grep -InE \
+            'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9-]+' \
+            || true)
+          if [ -n "$matches" ]; then
+            echo "$matches"
+            echo "::error::Potential secret committed"
+            exit 1
+          fi
+          echo "No secret patterns found"
+
+      # The Spring Boot 3.2.5 Gradle plugin is incompatible with Gradle 9
+      # (CopyProcessingSpec.getDirMode), so CI pins the verified toolchain:
+      # Gradle 8.7 on JDK 21 (the same pair used locally).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Test and build the jar
+        run: gradle test bootJar --no-daemon --console=plain
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-reports
+          path: |
+            build/reports/tests/test
+            build/test-results/test
+          if-no-files-found: ignore

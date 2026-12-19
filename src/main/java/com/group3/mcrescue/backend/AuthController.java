@@ -27,6 +27,19 @@ public class AuthController {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final BCryptPasswordEncoder ENCODER = new BCryptPasswordEncoder();
 
+    /** Brute-force throttle: 5 failed logins / minute per IP+email; 10 registers / minute per IP. */
+    private final LoginRateLimiter loginLimiter = new LoginRateLimiter(5, 60_000);
+    private final LoginRateLimiter registerLimiter = new LoginRateLimiter(10, 60_000);
+
+    private static String clientIp(jakarta.servlet.http.HttpServletRequest http) {
+        if (http == null) return "unknown";
+        String forwarded = http.getHeader("X-Forwarded-For");
+        if (forwarded != null && !forwarded.isBlank()) {
+            return forwarded.split(",")[0].trim();
+        }
+        return http.getRemoteAddr();
+    }
+
     private final JdbcTemplate jdbc;
 
     public AuthController(JdbcTemplate jdbc) {
@@ -36,7 +49,13 @@ public class AuthController {
     // =========================================================== REGISTER
 
     @PostMapping("/auth/register")
-    public ResponseEntity<Map<String, Object>> register(@RequestBody Map<String, Object> b) {
+    public ResponseEntity<Map<String, Object>> register(@RequestBody Map<String, Object> b,
+                                                        jakarta.servlet.http.HttpServletRequest http) {
+        String regKey = "reg|" + clientIp(http);
+        if (registerLimiter.tooManyAttempts(regKey, System.currentTimeMillis())) {
+            return ResponseEntity.status(429).body(errorBody("Too many attempts. Try again later."));
+        }
+        registerLimiter.recordFailure(regKey, System.currentTimeMillis());
         String email = str(b, "email");
         String password = str(b, "password");
         String role = str(b, "role");
@@ -78,20 +97,28 @@ public class AuthController {
     // =============================================================== LOGIN
 
     @PostMapping("/auth/login")
-    public ResponseEntity<Map<String, Object>> login(@RequestBody Map<String, Object> b) {
+    public ResponseEntity<Map<String, Object>> login(@RequestBody Map<String, Object> b,
+                                                     jakarta.servlet.http.HttpServletRequest http) {
         String email = str(b, "email");
         String password = str(b, "password");
+        String loginKey = "login|" + clientIp(http) + "|" + email.toLowerCase();
+        if (loginLimiter.tooManyAttempts(loginKey, System.currentTimeMillis())) {
+            return ResponseEntity.status(429).body(errorBody("Too many attempts. Try again later."));
+        }
 
         java.util.List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM auth_users WHERE auth_id = ?", email);
         if (rows.isEmpty()) {
+            loginLimiter.recordFailure(loginKey, System.currentTimeMillis());
             return ResponseEntity.status(401).body(errorBody("Invalid credentials"));
         }
         Map<String, Object> auth = rows.get(0);
         String hash = auth.get("password_hash") == null ? "" : String.valueOf(auth.get("password_hash"));
         if (!ENCODER.matches(password, hash)) {
+            loginLimiter.recordFailure(loginKey, System.currentTimeMillis());
             return ResponseEntity.status(401).body(errorBody("Invalid credentials"));
         }
+        loginLimiter.clear(loginKey);
 
         String userId = String.valueOf(auth.get("user_id"));
         String token = createToken(userId);
@@ -109,6 +136,12 @@ public class AuthController {
         java.util.List<Map<String, Object>> tokens = jdbc.queryForList(
                 "SELECT * FROM auth_tokens WHERE token = ?", token);
         if (tokens.isEmpty()) {
+            return ResponseEntity.status(401).body(errorBody("Invalid token"));
+        }
+        Object createdRaw = tokens.get(0).get("created_at");
+        long createdAt = createdRaw instanceof Number n ? n.longValue() : 0L;
+        if (createdAt <= 0 || System.currentTimeMillis() - createdAt > TokenAuthFilter.TOKEN_TTL_MS) {
+            jdbc.update("DELETE FROM auth_tokens WHERE token = ?", token);
             return ResponseEntity.status(401).body(errorBody("Invalid token"));
         }
         String userId = String.valueOf(tokens.get(0).get("user_id"));

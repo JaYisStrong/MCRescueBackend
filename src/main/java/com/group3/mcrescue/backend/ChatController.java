@@ -5,7 +5,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -28,7 +27,6 @@ import java.util.concurrent.ConcurrentHashMap;
  * best-effort persisted to the SQL Server {@code messages} table.</p>
  */
 @RestController
-@CrossOrigin(originPatterns = "*")
 public class ChatController {
 
     private static final int MAX_HISTORY = 500;
@@ -53,11 +51,26 @@ public class ChatController {
     @PostMapping("/requests/{id}/messages")
     public ResponseEntity<ChatMessage> postMessage(
             @PathVariable("id") String requestId,
-            @RequestBody ChatMessage message
+            @RequestBody ChatMessage message,
+            jakarta.servlet.http.HttpServletRequest http
     ) {
         if (message == null) {
             return ResponseEntity.badRequest().build();
         }
+        String authUser = http == null ? "" : String.valueOf(http.getAttribute("authUserId"));
+        if (authUser.isBlank() || authUser.equals("null")) {
+            return ResponseEntity.status(401).build();
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT rider_id, rescuer_id FROM rescue_requests WHERE request_id = ?", requestId);
+        if (!rows.isEmpty()) {
+            String riderId = String.valueOf(rows.get(0).get("rider_id"));
+            String rescuerId = String.valueOf(rows.get(0).get("rescuer_id"));
+            if (!authUser.equals(riderId) && !authUser.equals(rescuerId)) {
+                return ResponseEntity.status(403).build();
+            }
+        }
+        message.setSenderId(authUser);
         if (message.getRequestId() == null || message.getRequestId().isBlank()) {
             message.setRequestId(requestId);
         }
